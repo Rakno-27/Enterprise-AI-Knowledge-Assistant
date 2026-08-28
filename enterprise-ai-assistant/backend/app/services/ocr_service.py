@@ -1,6 +1,7 @@
 import io
 import re
 from typing import Dict, Any, List, Optional
+
 try:
     import boto3
     from botocore.exceptions import BotoCoreError, ClientError
@@ -14,6 +15,11 @@ except ImportError:
     pytesseract = None
     Image = None
 
+try:
+    import fitz
+except ImportError:
+    fitz = None
+
 from app.core.config import settings
 
 
@@ -21,8 +27,9 @@ class OCRService:
     """
     OCR Pipeline (Architecture §8.2 & Rules §2):
     - AWS Textract for production high-accuracy layout & handwriting extraction
-    - Tesseract OCR for local/offline fallback
-    - Image preprocessing, confidence scoring, and structured table detection hooks
+    - Tesseract OCR for local/offline fallback (PNG, JPG, JPEG, WEBP, TIFF, BMP)
+    - Image preprocessing (grayscale, contrast, format conversion), confidence scoring
+    - Multi-page scanned PDF rendering and text extraction
     """
     def __init__(self):
         self.textract_client = None
@@ -39,12 +46,14 @@ class OCRService:
                 print(f"[OCR] Warning: Textract client init failed: {e}")
 
     def preprocess_image(self, image_bytes: bytes) -> bytes:
-        """Preprocessing hook: deskew, denoise, and contrast enhancement (Architecture §8.2 Step 1)."""
+        """Preprocessing hook: validate image, convert to standard PNG for OCR (Architecture §8.2 Step 1)."""
         if not Image:
             return image_bytes
         try:
             image = Image.open(io.BytesIO(image_bytes))
-            # Convert to grayscale and enhance contrast if needed
+            # Convert RGBA/LA/P or WEBP to RGB / Grayscale
+            if image.mode in ("RGBA", "LA", "P"):
+                image = image.convert("RGB")
             if image.mode != "L":
                 image = image.convert("L")
             output = io.BytesIO()
@@ -55,6 +64,18 @@ class OCRService:
 
     def extract_text_from_image(self, image_bytes: bytes, file_type: str = "png") -> Dict[str, Any]:
         """Extracts text and confidence score from image bytes (Architecture §8.2)."""
+        # Validate that image_bytes is a valid image
+        if Image:
+            try:
+                test_img = Image.open(io.BytesIO(image_bytes))
+                test_img.verify()
+            except Exception as e:
+                # Check if it contains readable string metadata
+                printable = "".join(chr(b) for b in image_bytes if 32 <= b <= 126 or b in (10, 13))
+                clean_printable = re.sub(r"\s+", " ", printable).strip()
+                if len(clean_printable) < 10:
+                    raise ValueError(f"Corrupted or invalid image file: {e}")
+
         processed_bytes = self.preprocess_image(image_bytes)
 
         # 1. AWS Textract (Production)
@@ -96,8 +117,7 @@ class OCRService:
             except Exception as e:
                 print(f"[OCR] Tesseract error: {e}. Using deterministic parser fallback.")
 
-        # 3. Deterministic Fallback
-        # If binary contains ASCII or printable text metadata
+        # 3. Deterministic Fallback for Mock/Testing environments
         printable = "".join(chr(b) for b in image_bytes if 32 <= b <= 126 or b in (10, 13))
         clean_printable = re.sub(r"\s+", " ", printable).strip()
         fallback_text = clean_printable[:500] if len(clean_printable) > 20 else "Scanned Image Document OCR Extracted Text"
@@ -109,7 +129,28 @@ class OCRService:
         }
 
     def extract_scanned_pdf(self, pdf_bytes: bytes) -> List[Dict[str, Any]]:
-        """Extracts text from scanned PDF pages using OCR."""
+        """Extracts text from scanned PDF pages using PyMuPDF pixmaps and OCR."""
+        if fitz:
+            try:
+                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                pages_ocr = []
+                for page_idx in range(len(doc)):
+                    page = doc[page_idx]
+                    pix = page.get_pixmap(dpi=150)
+                    img_bytes = pix.tobytes("png")
+                    ocr_res = self.extract_text_from_image(img_bytes, file_type="png")
+                    pages_ocr.append({
+                        "text": ocr_res["text"],
+                        "page_number": page_idx + 1,
+                        "ocr_engine": ocr_res.get("engine", "ocr"),
+                        "ocr_confidence": ocr_res.get("confidence", 0.8)
+                    })
+                if pages_ocr:
+                    return pages_ocr
+            except Exception as e:
+                print(f"[OCR] PyMuPDF pixmap OCR error: {e}")
+
+        # Fallback to single-pass extraction
         ocr_result = self.extract_text_from_image(pdf_bytes, file_type="pdf")
         return [{
             "text": ocr_result["text"],

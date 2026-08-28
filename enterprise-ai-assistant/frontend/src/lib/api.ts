@@ -136,12 +136,20 @@ export async function uploadDocument(file: File): Promise<DocumentMetadata> {
     if (res.status === 403) {
       throw new Error('Access Forbidden: Only Administrators can upload documents.');
     }
-    throw new Error('Failed to upload document');
+    let errorDetail = 'Failed to upload document';
+    try {
+      const errJson = await res.json();
+      if (errJson.detail) {
+        errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+      }
+    } catch (_) {}
+    throw new Error(errorDetail);
   }
 
   const data = await res.json();
   return data.document;
 }
+
 
 export async function deleteDocument(docId: string): Promise<boolean> {
   try {

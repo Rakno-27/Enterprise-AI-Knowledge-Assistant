@@ -142,14 +142,25 @@ class RAGService:
         return all_embeddings
 
 
-    def _extract_pages(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
-        """Extract text content and page numbers based on file type (Architecture §8.1 & §8.2)."""
-        ft = file_type.lower()
-        if ft in ["txt", "md", "html", "htm"]:
-            text = content.decode("utf-8", errors="ignore")
-            return [{"text": text, "page_number": None}]
+    def _extract_pdf(self, content: bytes) -> List[Dict[str, Any]]:
+        """Extract text and page numbers from PDF documents using PyMuPDF (fitz) or pypdf."""
+        pages = []
+        total_extracted = ""
 
-        elif ft == "pdf":
+        # 1. Primary: PyMuPDF (fitz)
+        try:
+            import fitz
+            doc = fitz.open(stream=content, filetype="pdf")
+            for idx in range(len(doc)):
+                page = doc[idx]
+                page_text = page.get_text() or ""
+                total_extracted += page_text
+                pages.append({
+                    "text": page_text,
+                    "page_number": idx + 1
+                })
+        except Exception:
+            # 2. Secondary fallback: pypdf
             try:
                 pdf_file = io.BytesIO(content)
                 reader = PdfReader(pdf_file)
@@ -162,77 +173,303 @@ class RAGService:
                         "text": page_text,
                         "page_number": idx + 1
                     })
-                # If PDF text extraction is empty (scanned PDF), route to OCR pipeline (Architecture §8.2)
-                if not total_extracted.strip():
-                    return ocr_service.extract_scanned_pdf(content)
-                return pages
-            except Exception:
+            except Exception as e:
+                # If neither library can read and file does not start with PDF header
+                if not content.startswith(b"%PDF"):
+                    raise ValueError(f"Corrupted or invalid PDF document: {e}")
                 return ocr_service.extract_scanned_pdf(content)
 
-        elif ft in ["docx", "doc"]:
-            try:
-                docx_file = io.BytesIO(content)
-                doc = docx.Document(docx_file)
-                text = "\n".join(para.text for para in doc.paragraphs if para.text)
-                return [{"text": text, "page_number": None}]
-            except Exception as e:
-                raise ValueError(f"Failed to parse DOCX document: {e}")
+        # 3. If extracted text is empty across all pages, route to OCR (scanned PDF)
+        if not total_extracted.strip():
+            ocr_pages = ocr_service.extract_scanned_pdf(content)
+            return ocr_pages if ocr_pages else pages
 
-        elif ft in ["xlsx", "xls"]:
-            try:
-                import openpyxl
-                wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-                sheets_text = []
-                for sheet in wb.worksheets:
-                    rows_text = []
-                    for row in sheet.iter_rows(values_only=True):
-                        row_vals = [str(v) for v in row if v is not None]
-                        if row_vals:
-                            rows_text.append(" | ".join(row_vals))
-                    if rows_text:
-                        sheets_text.append(f"Sheet [{sheet.title}]:\n" + "\n".join(rows_text))
-                return [{"text": "\n\n".join(sheets_text), "page_number": None}]
-            except Exception as e:
-                raise ValueError(f"Failed to parse Excel spreadsheet: {e}")
+        return pages
 
-        elif ft in ["csv", "tsv"]:
+    def _extract_txt_md(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
+        """Extract text from plain text and Markdown files with multi-encoding resilience."""
+        for enc in ["utf-8", "utf-16", "latin-1", "cp1252"]:
             try:
-                text_content = content.decode("utf-8", errors="ignore")
-                delimiter = "\t" if ft == "tsv" else ","
-                reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
-                lines = [" | ".join(row) for row in reader if row]
-                return [{"text": "\n".join(lines), "page_number": None}]
-            except Exception as e:
-                raise ValueError(f"Failed to parse CSV/TSV file: {e}")
+                text = content.decode(enc)
+                if text.strip():
+                    return [{"text": text, "page_number": None}]
+            except (UnicodeDecodeError, LookupError):
+                continue
+        text = content.decode("utf-8", errors="replace")
+        if not text.strip():
+            raise ValueError("Document contains no text content.")
+        return [{"text": text, "page_number": None}]
 
-        elif ft in ["pptx", "ppt"]:
+    def _extract_docx(self, content: bytes) -> List[Dict[str, Any]]:
+        """Extract text, headings, and tables from Word DOCX documents."""
+        try:
+            docx_file = io.BytesIO(content)
+            doc = docx.Document(docx_file)
+            lines = []
+            for para in doc.paragraphs:
+                if para.text.strip():
+                    lines.append(para.text)
+            for table in doc.tables:
+                for row in table.rows:
+                    cell_texts = [cell.text.strip().replace("\n", " ") for cell in row.cells if cell.text.strip()]
+                    if cell_texts:
+                        lines.append(" | ".join(cell_texts))
+            text = "\n".join(lines)
+            if not text.strip():
+                raise ValueError("DOCX document contains no text content.")
+            return [{"text": text, "page_number": None}]
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Corrupted or invalid DOCX document: {e}")
+
+    def _extract_doc(self, content: bytes) -> List[Dict[str, Any]]:
+        """Handle legacy Word .doc files gracefully with text recovery or clear conversion guidance."""
+        try:
+            return self._extract_docx(content)
+        except Exception:
+            pass
+
+        # Attempt to extract ASCII/Unicode printable text streams from binary OLE container
+        text = "".join(chr(b) for b in content if 32 <= b <= 126 or b in (10, 13))
+        clean = re.sub(r"\s+", " ", text).strip()
+        if len(clean) > 50:
+            return [{"text": clean, "page_number": None}]
+        raise ValueError("Legacy .doc binary format requires conversion to modern .docx or PDF.")
+
+    def _extract_excel(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
+        """Extract worksheet names, column headers, and rows from Excel spreadsheets (XLSX / XLS)."""
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+            sheets_text = []
+            for sheet in wb.worksheets:
+                rows_text = []
+                for row in sheet.iter_rows(values_only=True):
+                    row_vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                    if row_vals:
+                        rows_text.append(" | ".join(row_vals))
+                if rows_text:
+                    sheets_text.append(f"Sheet [{sheet.title}]:\n" + "\n".join(rows_text))
+            if not sheets_text:
+                raise ValueError("Spreadsheet contains no readable data or all sheets are empty.")
+            return [{"text": "\n\n".join(sheets_text), "page_number": None}]
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            if file_type == "xls":
+                try:
+                    import pandas as pd
+                    excel_file = io.BytesIO(content)
+                    xls = pd.ExcelFile(excel_file)
+                    sheets_text = []
+                    for sheet_name in xls.sheet_names:
+                        df = pd.read_excel(xls, sheet_name=sheet_name)
+                        if not df.empty:
+                            sheets_text.append(f"Sheet [{sheet_name}]:\n" + df.to_string(index=False))
+                    if sheets_text:
+                        return [{"text": "\n\n".join(sheets_text), "page_number": None}]
+                except Exception:
+                    pass
+                raise ValueError("Legacy .xls binary spreadsheet requires conversion to .xlsx or CSV.")
+            raise ValueError(f"Corrupted or invalid Excel spreadsheet: {e}")
+
+
+    def _extract_csv_tsv(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
+        """Extract structured tabular rows from CSV and TSV files preserving columns."""
+        for enc in ["utf-8", "utf-16", "latin-1", "cp1252"]:
             try:
-                from pptx import Presentation
-                prs = Presentation(io.BytesIO(content))
-                slides = []
-                for idx, slide in enumerate(prs.slides):
-                    slide_text = []
-                    for shape in slide.shapes:
-                        if shape.has_text_frame:
-                            slide_text.append(shape.text)
+                text_content = content.decode(enc)
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        else:
+            text_content = content.decode("utf-8", errors="replace")
+
+        delimiter = "\t" if file_type == "tsv" else ","
+        try:
+            reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
+            lines = [" | ".join(cell.strip() for cell in row) for row in reader if any(cell.strip() for cell in row)]
+            if not lines:
+                raise ValueError("CSV/TSV file contains no data.")
+            return [{"text": "\n".join(lines), "page_number": None}]
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Malformed CSV/TSV file: {e}")
+
+    def _extract_pptx(self, content: bytes) -> List[Dict[str, Any]]:
+        """Extract slide titles, text frames, tables, and speaker notes from PowerPoint PPTX."""
+        try:
+            from pptx import Presentation
+            prs = Presentation(io.BytesIO(content))
+            slides = []
+            for idx, slide in enumerate(prs.slides):
+                slide_parts = []
+                for shape in slide.shapes:
+                    if shape.has_text_frame:
+                        t = shape.text.strip()
+                        if t:
+                            slide_parts.append(t)
+                    elif shape.has_table:
+                        for row in shape.table.rows:
+                            row_cells = [cell.text.strip().replace("\n", " ") for cell in row.cells if cell.text.strip()]
+                            if row_cells:
+                                slide_parts.append(" | ".join(row_cells))
+                if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                    notes = slide.notes_slide.notes_text_frame.text.strip()
+                    if notes:
+                        slide_parts.append(f"Notes: {notes}")
+
+                slide_text = "\n".join(slide_parts)
+                if slide_text:
                     slides.append({
-                        "text": "\n".join(slide_text),
+                        "text": f"--- Slide {idx + 1} ---\n{slide_text}",
                         "page_number": idx + 1
                     })
-                return slides
-            except Exception as e:
-                raise ValueError(f"Failed to parse PowerPoint presentation: {e}")
+            if not slides:
+                raise ValueError("PowerPoint presentation contains no readable text.")
+            return slides
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Corrupted or invalid PowerPoint presentation: {e}")
 
-        elif ft in ["png", "jpg", "jpeg", "tiff", "bmp"]:
-            ocr_res = ocr_service.extract_text_from_image(content, file_type=ft)
-            return [{
-                "text": ocr_res["text"],
-                "page_number": 1,
-                "ocr_confidence": ocr_res["confidence"]
-            }]
+    def _extract_ppt(self, content: bytes) -> List[Dict[str, Any]]:
+        """Handle legacy PowerPoint .ppt files gracefully."""
+        text = "".join(chr(b) for b in content if 32 <= b <= 126 or b in (10, 13))
+        clean = re.sub(r"\s+", " ", text).strip()
+        if len(clean) > 50:
+            return [{"text": clean, "page_number": 1}]
+        raise ValueError("Legacy .ppt binary format requires conversion to modern .pptx or PDF.")
 
+    def _extract_xml(self, content: bytes) -> List[Dict[str, Any]]:
+        """Parse structured XML and convert into clean hierarchical human-readable text."""
+        import xml.etree.ElementTree as ET
+        try:
+            root = ET.fromstring(content)
+        except ET.ParseError as pe:
+            raise ValueError(f"Malformed XML document: {pe}")
+        except Exception as e:
+            raise ValueError(f"Corrupted or invalid XML document: {e}")
+
+        lines = []
+        def _elem_to_text(elem, depth=0):
+            indent = "  " * depth
+            tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            attr_str = " ".join(f'{k}="{v}"' for k, v in elem.attrib.items())
+            attr_part = f" ({attr_str})" if attr_str else ""
+            text = elem.text.strip() if elem.text and elem.text.strip() else ""
+
+            if text and not list(elem):
+                lines.append(f"{indent}<{tag}{attr_part}>: {text}")
+            else:
+                lines.append(f"{indent}<{tag}{attr_part}>")
+                if text:
+                    lines.append(f"{indent}  {text}")
+                for child in elem:
+                    _elem_to_text(child, depth + 1)
+
+        _elem_to_text(root)
+        result_text = "\n".join(lines).strip()
+        if not result_text:
+            raise ValueError("XML document contains no text content.")
+        return [{"text": result_text, "page_number": None}]
+
+    def _extract_json(self, content: bytes) -> List[Dict[str, Any]]:
+        """Parse JSON and convert into structured human-readable text."""
+        import json
+        for enc in ["utf-8", "utf-16", "latin-1"]:
+            try:
+                raw_text = content.decode(enc)
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
         else:
-            raise ValueError(f"Unsupported file type: {file_type}")
+            raw_text = content.decode("utf-8", errors="replace")
+
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as jde:
+            raise ValueError(f"Malformed JSON document: {jde}")
+        except Exception as e:
+            raise ValueError(f"Corrupted or invalid JSON document: {e}")
+
+        if isinstance(data, list):
+            items_text = []
+            for idx, item in enumerate(data):
+                if isinstance(item, dict):
+                    entries = [f"  {k}: {v}" for k, v in item.items()]
+                    items_text.append(f"Item {idx + 1}:\n" + "\n".join(entries))
+                else:
+                    items_text.append(f"Item {idx + 1}: {item}")
+            structured_text = "\n\n".join(items_text)
+        elif isinstance(data, dict):
+            entries = []
+            for k, v in data.items():
+                if isinstance(v, (dict, list)):
+                    entries.append(f"{k}:\n  {json.dumps(v, indent=2)}")
+                else:
+                    entries.append(f"{k}: {v}")
+            structured_text = "\n".join(entries)
+        else:
+            structured_text = str(data)
+
+        if not structured_text.strip():
+            raise ValueError("JSON document is empty.")
+        return [{"text": structured_text, "page_number": None}]
+
+    def _extract_image(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
+        """Extract text from images (PNG, JPG, JPEG, WEBP, TIFF, BMP) using OCR pipeline."""
+        from PIL import Image
+        try:
+            img = Image.open(io.BytesIO(content))
+            img.verify()
+        except Exception as e:
+            # Check for printable metadata before failing
+            printable = "".join(chr(b) for b in content if 32 <= b <= 126 or b in (10, 13))
+            clean_printable = re.sub(r"\s+", " ", printable).strip()
+            if len(clean_printable) < 10:
+                raise ValueError(f"Corrupted or invalid image file: {e}")
+
+        ocr_res = ocr_service.extract_text_from_image(content, file_type=file_type)
+        text = ocr_res.get("text", "").strip()
+        if not text:
+            raise ValueError("Image OCR could not detect any readable text.")
+        return [{
+            "text": text,
+            "page_number": 1,
+            "ocr_confidence": ocr_res.get("confidence", 0.8),
+            "ocr_engine": ocr_res.get("engine", "ocr")
+        }]
+
+    def _extract_pages(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
+        """Unified content extraction dispatcher across all supported enterprise document formats."""
+        ft = file_type.lower()
+        if ft in ["txt", "md", "markdown", "html", "htm"]:
+            return self._extract_txt_md(content, ft)
+        elif ft == "pdf":
+            return self._extract_pdf(content)
+        elif ft in ["docx"]:
+            return self._extract_docx(content)
+        elif ft in ["doc"]:
+            return self._extract_doc(content)
+        elif ft in ["xlsx", "xls"]:
+            return self._extract_excel(content, ft)
+        elif ft in ["csv", "tsv"]:
+            return self._extract_csv_tsv(content, ft)
+        elif ft in ["pptx"]:
+            return self._extract_pptx(content)
+        elif ft in ["ppt"]:
+            return self._extract_ppt(content)
+        elif ft in ["xml"]:
+            return self._extract_xml(content)
+        elif ft in ["json"]:
+            return self._extract_json(content)
+        elif ft in ["png", "jpg", "jpeg", "webp", "tiff", "bmp"]:
+            return self._extract_image(content, ft)
+        else:
+            raise ValueError(f"Unsupported file type: .{file_type}")
 
     def _create_chunks(self, pages: List[Dict[str, Any]], chunk_size: int = 1000, chunk_overlap: int = 200) -> List[Dict[str, Any]]:
         """Split pages/sections text into chunks with sliding window character count and overlap."""
@@ -260,11 +497,8 @@ class RAGService:
                 
                 # Try to adjust the end to a boundary (newline or space) to avoid cutting words
                 if end < len(text):
-                    # Look back up to 15% of chunk_size (150 chars) for sentence/word boundaries
                     lookback_limit = max(start, end - 150)
                     boundary_idx = -1
-                    
-                    # Try newline first, then space
                     for char in ['\n', ' ']:
                         pos = text.rfind(char, lookback_limit, end)
                         if pos != -1:
@@ -272,7 +506,7 @@ class RAGService:
                             break
                             
                     if boundary_idx != -1:
-                        end = boundary_idx + 1 # include the separator space/newline
+                        end = boundary_idx + 1
                         chunk_text = text[start:end]
                 
                 chunk_text = chunk_text.strip()
@@ -283,7 +517,6 @@ class RAGService:
                     })
                     
                 start = end - chunk_overlap
-                # If start gets stuck or goes backwards, force step forward
                 if start <= start + chunk_overlap - chunk_size:
                     start = end
         return chunks
@@ -304,7 +537,6 @@ class RAGService:
         text = re.sub(r"[\x00-\x08\x0B-\x1F\x7F-\x9F]", "", text)
         return text.strip()
 
-
     async def ingest_document(
         self,
         db: Session,
@@ -315,27 +547,44 @@ class RAGService:
     ) -> DocumentMetadata:
         doc_id = f"doc-{uuid.uuid4().hex[:8]}"
         supported_types = [
-            "pdf", "docx", "doc", "txt", "md", "xlsx", "xls",
-            "csv", "tsv", "pptx", "ppt", "png", "jpg", "jpeg", "html", "htm"
+            "pdf", "docx", "doc", "txt", "md", "markdown", "xlsx", "xls",
+            "csv", "tsv", "pptx", "ppt", "xml", "json", "png", "jpg", "jpeg", "webp",
+            "tiff", "bmp", "html", "htm"
         ]
         effective_client_id = client_id or settings.DEFAULT_CLIENT_ID
         
-        # 1. File size validation (15MB Limit)
-        max_size = 15 * 1024 * 1024
+        # 1. Filename sanitization to prevent path traversal
+        import os
+        clean_filename = os.path.basename(filename.replace("\\", "/"))
+        clean_filename = re.sub(r'[\x00-\x1f\x7f]', '', clean_filename).strip()
+        if not clean_filename or clean_filename in [".", ".."]:
+            clean_filename = f"document_{uuid.uuid4().hex[:8]}.{file_type}"
+        filename = clean_filename
+
+        # 2. Empty file validation
+        if not content or len(content) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty (0 bytes)."
+            )
+
+        # 3. File size validation (25MB Limit)
+        max_size = 25 * 1024 * 1024
         if len(content) > max_size:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File exceeds maximum size limit of 15MB. Provided: {len(content) / (1024 * 1024):.2f}MB"
+                detail=f"File exceeds maximum size limit of 25MB. Provided: {len(content) / (1024 * 1024):.2f}MB"
             )
 
-        # 2. File type validation
-        if file_type.lower() not in supported_types:
+        # 4. File type whitelist validation
+        norm_type = file_type.lower().lstrip(".")
+        if norm_type not in supported_types:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported file type: .{file_type}. Supported formats: {', '.join(supported_types)}"
+                detail=f"Unsupported file type: .{file_type}. Supported formats: PDF, DOCX, XLSX, PPTX, CSV, XML, JSON, TXT, MD, Images (PNG, JPG, WEBP)."
             )
 
-        # 3. SHA-256 Checksum for Deduplication & Versioning (Architecture §8.4)
+        # 5. SHA-256 Checksum for Deduplication & Versioning (Architecture §8.4)
         doc_hash = hashlib.sha256(content).hexdigest()
         version_id = f"v-{doc_hash[:12]}"
 
@@ -344,20 +593,20 @@ class RAGService:
         chunks = []
 
         try:
-            # 4. Text extraction run off the main event loop to avoid thread blocking
-            pages = await anyio.to_thread.run_sync(self._extract_pages, content, file_type)
+            # 6. Text extraction run off the main event loop to avoid thread blocking
+            pages = await anyio.to_thread.run_sync(self._extract_pages, content, norm_type)
             
-            # 5. Metadata Extraction & Auto-Tagging (Architecture §8.3)
+            # 7. Metadata Extraction & Auto-Tagging (Architecture §8.3)
             full_doc_text = " ".join(p.get("text", "") for p in pages if p.get("text"))
             doc_metadata = metadata_service.extract_metadata(
                 filename=filename,
                 content_text=full_doc_text,
                 client_id=effective_client_id,
-                file_type=file_type
+                file_type=norm_type
             )
 
-            # 6. Chunk text using adaptive strategy dispatcher (Architecture §7 Stage 1)
-            chunks = chunking_engine.chunk_document(pages, file_type)
+            # 8. Chunk text using adaptive strategy dispatcher (Architecture §7 Stage 1)
+            chunks = chunking_engine.chunk_document(pages, norm_type)
             if not chunks:
                 raise ValueError("Document has no readable text content (empty or corrupted).")
                 
