@@ -8,12 +8,16 @@ try:
 except ImportError:
     boto3 = None
 
+MAX_OCR_PAGES = 50
+MAX_IMAGE_DIM = 8192
+MAX_IMAGE_TOTAL_PIXELS = 64_000_000
+
 try:
     import pytesseract
     from PIL import Image
     # Security limit: Prevent decompression bombs on massive image resolutions
     if Image:
-        Image.MAX_IMAGE_PIXELS = 64_000_000
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_TOTAL_PIXELS
 except ImportError:
     pytesseract = None
     Image = None
@@ -24,9 +28,6 @@ except ImportError:
     fitz = None
 
 from app.core.config import settings
-
-MAX_OCR_PAGES = 50
-MAX_IMAGE_DIM = 8192
 
 
 class OCRService:
@@ -82,8 +83,8 @@ class OCRService:
                 w, h = test_img.size
                 if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
                     raise ValueError(f"Image dimensions ({w}x{h}) exceed maximum allowed dimension ({MAX_IMAGE_DIM}px).")
-                if (w * h) > 64_000_000:
-                    raise ValueError(f"Image total pixels ({w * h}) exceed maximum allowed limit (64M px).")
+                if (w * h) > MAX_IMAGE_TOTAL_PIXELS:
+                    raise ValueError(f"Image total pixels ({w * h}) exceed maximum allowed limit ({MAX_IMAGE_TOTAL_PIXELS}px).")
                 test_img.verify()
             except Exception as e:
                 if isinstance(e, ValueError):
@@ -93,6 +94,7 @@ class OCRService:
                 clean_printable = re.sub(r"\s+", " ", printable).strip()
                 if len(clean_printable) < 10:
                     raise ValueError(f"Corrupted or invalid image file: {e}")
+
 
         processed_bytes = self.preprocess_image(image_bytes)
 

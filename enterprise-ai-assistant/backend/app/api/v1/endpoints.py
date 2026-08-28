@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, UploadFile, File, HTTPException, status, Depends
 from fastapi.responses import StreamingResponse, PlainTextResponse
 from sqlalchemy.orm import Session
@@ -16,8 +17,10 @@ from app.services.rag_service import rag_service
 from app.core.database import get_db
 from app.core.auth import get_current_user, RequireRole, RequirePermission, UserClaims
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
 
 @router.get("/health", response_model=HealthResponse, tags=["System"])
 async def health_check():
@@ -102,12 +105,12 @@ async def upload_document(
             detail=str(ve)
         )
     except Exception as e:
-        import logging
-        logging.getLogger(__name__).error(f"Unexpected error ingesting document {file.filename}: {e}", exc_info=True)
+        logger.exception("Unexpected error ingesting document %s", file.filename)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred while processing the document."
-        )
+        ) from e
+
 
 
     return DocumentUploadResponse(

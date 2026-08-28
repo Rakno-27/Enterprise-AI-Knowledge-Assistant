@@ -39,6 +39,13 @@ MAX_PDF_PAGE_COUNT = 500                    # Max pages parsed per PDF
 MAX_IMAGE_DIMENSION = 8192                  # Max width/height for raster images
 MAX_IMAGE_TOTAL_PIXELS = 64_000_000         # 64 Megapixels max
 
+SUPPORTED_DOCUMENT_EXTENSIONS = [
+    "pdf", "docx", "doc", "txt", "md", "markdown", "xlsx", "xls",
+    "csv", "tsv", "pptx", "ppt", "xml", "json", "png", "jpg", "jpeg", "webp",
+    "tiff", "tif", "bmp", "html", "htm"
+]
+
+
 
 class RAGService:
     def __init__(self):
@@ -633,11 +640,6 @@ class RAGService:
         client_id: Optional[str] = None
     ) -> DocumentMetadata:
         doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-        supported_types = [
-            "pdf", "docx", "doc", "txt", "md", "markdown", "xlsx", "xls",
-            "csv", "tsv", "pptx", "ppt", "xml", "json", "png", "jpg", "jpeg", "webp",
-            "tiff", "bmp", "html", "htm"
-        ]
         effective_client_id = client_id or settings.DEFAULT_CLIENT_ID
         
         # 1. Filename sanitization to prevent path traversal
@@ -665,11 +667,12 @@ class RAGService:
 
         # 4. File type whitelist validation
         norm_type = file_type.lower().lstrip(".")
-        if norm_type not in supported_types:
+        if norm_type not in SUPPORTED_DOCUMENT_EXTENSIONS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported file type: .{file_type}. Supported formats: PDF, DOCX, XLSX, PPTX, CSV, XML, JSON, TXT, MD, Images (PNG, JPG, WEBP)."
+                detail=f"Unsupported file type: .{file_type}. Supported formats: {', '.join(SUPPORTED_DOCUMENT_EXTENSIONS)}"
             )
+
 
         # 5. SHA-256 Checksum for Deduplication & Versioning (Architecture §8.4)
         doc_hash = hashlib.sha256(content).hexdigest()

@@ -15,6 +15,8 @@ const SUPPORTED_EXTENSIONS = [
   'png', 'jpg', 'jpeg', 'webp', 'tiff', 'tif', 'bmp'
 ];
 
+const ACCEPT_ATTRIBUTE = SUPPORTED_EXTENSIONS.map(ext => `.${ext}`).join(',');
+const SUPPORTED_EXTENSIONS_STRING = SUPPORTED_EXTENSIONS.map(ext => ext.toUpperCase()).join(', ');
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
 export const DocumentModal: React.FC<DocumentModalProps> = ({
@@ -43,7 +45,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
       // 2. Extension validation
       if (!SUPPORTED_EXTENSIONS.includes(ext)) {
-        setError(`Unsupported file type (.${ext}). Supported formats: PDF, DOCX, DOC, XLSX, XLS, CSV, TSV, PPTX, PPT, XML, JSON, TXT, MD, HTML, Images (PNG, JPG, WEBP, TIFF, BMP).`);
+        setError(`Unsupported file type (.${ext}). Supported formats: ${SUPPORTED_EXTENSIONS_STRING}.`);
         setSelectedFile(null);
         return;
       }
@@ -104,7 +106,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
           <input
             id="file-input-modal"
             type="file"
-            accept=".pdf,.txt,.md,.markdown,.html,.htm,.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.ppt,.xml,.json,.png,.jpg,.jpeg,.webp,.tiff,.tif,.bmp"
+            accept={ACCEPT_ATTRIBUTE}
             className="hidden"
             onChange={handleFileChange}
           />
@@ -117,7 +119,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
           ) : (
             <div>
               <p className="font-medium text-text-primary mb-1">Click or drag file to upload</p>
-              <p className="text-xs text-text-muted">Supports PDF, DOCX, XLSX, PPTX, CSV, XML, JSON, TXT, MD, HTML, Images (Max 25MB)</p>
+              <p className="text-xs text-text-muted">Supports {SUPPORTED_EXTENSIONS_STRING} (Max 25MB)</p>
             </div>
           )}
         </div>

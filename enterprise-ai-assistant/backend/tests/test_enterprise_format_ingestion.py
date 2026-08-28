@@ -227,20 +227,31 @@ def test_json_extraction_structured():
 
 
 def test_image_ocr_png_webp_tiff_bmp():
-    """Verify OCR pipeline extracts text from PNG, WEBP, TIFF, and BMP images."""
+    """Verify OCR pipeline extracts text from PNG, WEBP, TIFF, TIF, and BMP images."""
     from PIL import Image
-    # Create simple in-memory PNG
+    # Create simple in-memory blank test image
     img = Image.new("RGB", (200, 50), color=(255, 255, 255))
     
-    for fmt, ext in [("PNG", "png"), ("WEBP", "webp"), ("TIFF", "tiff"), ("BMP", "bmp")]:
-        img_io = io.BytesIO()
-        img.save(img_io, format=fmt)
-        img_bytes = img_io.getvalue()
+    with patch.object(ocr_service, "extract_text_from_image") as mock_ocr:
+        mock_ocr.return_value = {
+            "text": "Enterprise Dashboard OCR Content",
+            "confidence": 0.94,
+            "engine": "mock_engine"
+        }
 
-        pages = rag_service._extract_pages(img_bytes, file_type=ext)
-        assert len(pages) == 1
-        assert pages[0]["page_number"] == 1
-        assert "ocr_confidence" in pages[0]
+        for fmt, ext in [("PNG", "png"), ("WEBP", "webp"), ("TIFF", "tiff"), ("TIFF", "tif"), ("BMP", "bmp")]:
+            img_io = io.BytesIO()
+            img.save(img_io, format=fmt)
+            img_bytes = img_io.getvalue()
+
+            pages = rag_service._extract_pages(img_bytes, file_type=ext)
+            assert len(pages) == 1
+            assert pages[0]["page_number"] == 1
+            assert pages[0]["text"] == "Enterprise Dashboard OCR Content"
+            assert pages[0]["ocr_confidence"] == 0.94
+            assert pages[0]["ocr_engine"] == "mock_engine"
+            assert mock_ocr.called
+
 
 
 # ---------------------------------------------------------------------------
