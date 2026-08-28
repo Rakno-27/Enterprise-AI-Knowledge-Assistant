@@ -19,6 +19,8 @@ except ImportError:
 
 import hashlib
 import csv
+import zipfile
+import html
 from app.core.config import settings
 from app.models.document import DocumentDB
 from app.schemas.document import DocumentMetadata
@@ -28,6 +30,15 @@ from app.services.storage_service import storage_service
 from app.services.chunking_service import chunking_engine
 from app.services.ocr_service import ocr_service
 from app.services.metadata_service import metadata_service
+
+# Security Constants (Document Ingestion & DoS Protection)
+MAX_ZIP_EXTRACTED_SIZE = 100 * 1024 * 1024  # 100 MB max uncompressed size
+MAX_ZIP_COMPRESSION_RATIO = 50.0            # Max 50:1 compression ratio
+MAX_ZIP_FILE_COUNT = 10_000                 # Max entries in OOXML zip
+MAX_PDF_PAGE_COUNT = 500                    # Max pages parsed per PDF
+MAX_IMAGE_DIMENSION = 8192                  # Max width/height for raster images
+MAX_IMAGE_TOTAL_PIXELS = 64_000_000         # 64 Megapixels max
+
 
 class RAGService:
     def __init__(self):
@@ -142,15 +153,46 @@ class RAGService:
         return all_embeddings
 
 
+    def _validate_zip_archive(self, content: bytes, format_name: str) -> None:
+        """Validate OOXML zip archive against zip bombs, excessive compression ratios, and directory traversal."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                total_uncompressed = 0
+                file_count = 0
+                for info in zf.infolist():
+                    file_count += 1
+                    if file_count > MAX_ZIP_FILE_COUNT:
+                        raise ValueError(f"{format_name} rejected: archive contains excessive entries (>{MAX_ZIP_FILE_COUNT}).")
+                    
+                    if ".." in info.filename or info.filename.startswith("/") or info.filename.startswith("\\"):
+                        raise ValueError(f"{format_name} rejected: malicious path traversal in archive structure.")
+
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > MAX_ZIP_EXTRACTED_SIZE:
+                        raise ValueError(f"{format_name} rejected: uncompressed size exceeds {MAX_ZIP_EXTRACTED_SIZE // (1024 * 1024)}MB limit (Zip bomb protection).")
+                    
+                    if info.compress_size > 0:
+                        ratio = info.file_size / info.compress_size
+                        if ratio > MAX_ZIP_COMPRESSION_RATIO:
+                            raise ValueError(f"{format_name} rejected: abnormal compression ratio ({ratio:.1f}:1) detected (Zip bomb protection).")
+        except zipfile.BadZipFile:
+            raise ValueError(f"Corrupted or invalid {format_name} archive structure.")
+
     def _extract_pdf(self, content: bytes) -> List[Dict[str, Any]]:
         """Extract text and page numbers from PDF documents using PyMuPDF (fitz) or pypdf."""
         pages = []
         total_extracted = ""
+        opened_successfully = False
 
         # 1. Primary: PyMuPDF (fitz)
         try:
             import fitz
             doc = fitz.open(stream=content, filetype="pdf")
+            opened_successfully = True
+            if len(doc) > MAX_PDF_PAGE_COUNT:
+                doc.close()
+                raise ValueError(f"PDF exceeds maximum page limit of {MAX_PDF_PAGE_COUNT} pages.")
+
             for idx in range(len(doc)):
                 page = doc[idx]
                 page_text = page.get_text() or ""
@@ -159,11 +201,19 @@ class RAGService:
                     "text": page_text,
                     "page_number": idx + 1
                 })
-        except Exception:
+            doc.close()
+        except Exception as fitz_err:
+            if isinstance(fitz_err, ValueError):
+                raise
             # 2. Secondary fallback: pypdf
             try:
                 pdf_file = io.BytesIO(content)
                 reader = PdfReader(pdf_file)
+                num_pages = len(reader.pages)
+                opened_successfully = True
+                if num_pages > MAX_PDF_PAGE_COUNT:
+                    raise ValueError(f"PDF exceeds maximum page limit of {MAX_PDF_PAGE_COUNT} pages.")
+
                 pages = []
                 total_extracted = ""
                 for idx, page in enumerate(reader.pages):
@@ -173,35 +223,53 @@ class RAGService:
                         "text": page_text,
                         "page_number": idx + 1
                     })
-            except Exception as e:
-                # If neither library can read and file does not start with PDF header
-                if not content.startswith(b"%PDF"):
-                    raise ValueError(f"Corrupted or invalid PDF document: {e}")
-                return ocr_service.extract_scanned_pdf(content)
+            except Exception as pypdf_err:
+                if isinstance(pypdf_err, ValueError):
+                    raise
+                # Both parsers failed to parse as valid PDF
+                raise ValueError(f"Corrupted or invalid PDF document: {fitz_err or pypdf_err}")
 
-        # 3. If extracted text is empty across all pages, route to OCR (scanned PDF)
-        if not total_extracted.strip():
+        # 3. If PDF was successfully opened and parsed but contains no embedded text, route to OCR
+        if opened_successfully and not total_extracted.strip():
             ocr_pages = ocr_service.extract_scanned_pdf(content)
-            return ocr_pages if ocr_pages else pages
+            if ocr_pages and any(p.get("text", "").strip() for p in ocr_pages):
+                return ocr_pages
+
+        if not pages or not total_extracted.strip():
+            raise ValueError("PDF document contains no readable text or scanned content.")
 
         return pages
 
     def _extract_txt_md(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
-        """Extract text from plain text and Markdown files with multi-encoding resilience."""
+        """Extract text from plain text, Markdown, and HTML files with multi-encoding resilience."""
+        raw_text = None
         for enc in ["utf-8", "utf-16", "latin-1", "cp1252"]:
             try:
-                text = content.decode(enc)
-                if text.strip():
-                    return [{"text": text, "page_number": None}]
+                raw_text = content.decode(enc)
+                if raw_text.strip():
+                    break
             except (UnicodeDecodeError, LookupError):
                 continue
-        text = content.decode("utf-8", errors="replace")
+        if raw_text is None:
+            raw_text = content.decode("utf-8", errors="replace")
+
+        if file_type in ["html", "htm"]:
+            # Remove scripts and styles
+            cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", raw_text, flags=re.DOTALL | re.IGNORECASE)
+            # Strip tags and unescape entities
+            cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+            text = html.unescape(cleaned)
+            text = re.sub(r"\s+", " ", text).strip()
+        else:
+            text = raw_text
+
         if not text.strip():
             raise ValueError("Document contains no text content.")
         return [{"text": text, "page_number": None}]
 
     def _extract_docx(self, content: bytes) -> List[Dict[str, Any]]:
-        """Extract text, headings, and tables from Word DOCX documents."""
+        """Extract text, headings, and tables from Word DOCX documents with zip bomb protection."""
+        self._validate_zip_archive(content, "DOCX")
         try:
             docx_file = io.BytesIO(content)
             doc = docx.Document(docx_file)
@@ -238,7 +306,8 @@ class RAGService:
         raise ValueError("Legacy .doc binary format requires conversion to modern .docx or PDF.")
 
     def _extract_excel(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
-        """Extract worksheet names, column headers, and rows from Excel spreadsheets (XLSX / XLS)."""
+        """Extract worksheet names, column headers, and rows from Excel XLSX spreadsheets."""
+        self._validate_zip_archive(content, "XLSX")
         try:
             import openpyxl
             wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
@@ -257,23 +326,31 @@ class RAGService:
         except Exception as e:
             if isinstance(e, ValueError):
                 raise
-            if file_type == "xls":
-                try:
-                    import pandas as pd
-                    excel_file = io.BytesIO(content)
-                    xls = pd.ExcelFile(excel_file)
-                    sheets_text = []
-                    for sheet_name in xls.sheet_names:
-                        df = pd.read_excel(xls, sheet_name=sheet_name)
-                        if not df.empty:
-                            sheets_text.append(f"Sheet [{sheet_name}]:\n" + df.to_string(index=False))
-                    if sheets_text:
-                        return [{"text": "\n\n".join(sheets_text), "page_number": None}]
-                except Exception:
-                    pass
-                raise ValueError("Legacy .xls binary spreadsheet requires conversion to .xlsx or CSV.")
             raise ValueError(f"Corrupted or invalid Excel spreadsheet: {e}")
 
+    def _extract_xls(self, content: bytes) -> List[Dict[str, Any]]:
+        """Extract worksheet names, column headers, and rows from legacy Excel binary (.xls) workbooks."""
+        try:
+            import xlrd
+            wb = xlrd.open_workbook(file_contents=content)
+            sheets_text = []
+            for sheet_idx in range(wb.nsheets):
+                sheet = wb.sheet_by_index(sheet_idx)
+                rows_text = []
+                for row_idx in range(sheet.nrows):
+                    row_vals = [str(sheet.cell_value(row_idx, col_idx)).strip() for col_idx in range(sheet.ncols)]
+                    clean_vals = [v for v in row_vals if v]
+                    if clean_vals:
+                        rows_text.append(" | ".join(clean_vals))
+                if rows_text:
+                    sheets_text.append(f"Sheet [{sheet.name}]:\n" + "\n".join(rows_text))
+            if not sheets_text:
+                raise ValueError("Legacy Excel .xls spreadsheet contains no readable data.")
+            return [{"text": "\n\n".join(sheets_text), "page_number": None}]
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Corrupted or invalid legacy Excel (.xls) file: {e}")
 
     def _extract_csv_tsv(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
         """Extract structured tabular rows from CSV and TSV files preserving columns."""
@@ -299,7 +376,8 @@ class RAGService:
             raise ValueError(f"Malformed CSV/TSV file: {e}")
 
     def _extract_pptx(self, content: bytes) -> List[Dict[str, Any]]:
-        """Extract slide titles, text frames, tables, and speaker notes from PowerPoint PPTX."""
+        """Extract slide titles, text frames, tables, and speaker notes from PowerPoint PPTX with zip bomb protection."""
+        self._validate_zip_archive(content, "PPTX")
         try:
             from pptx import Presentation
             prs = Presentation(io.BytesIO(content))
@@ -344,14 +422,12 @@ class RAGService:
         raise ValueError("Legacy .ppt binary format requires conversion to modern .pptx or PDF.")
 
     def _extract_xml(self, content: bytes) -> List[Dict[str, Any]]:
-        """Parse structured XML and convert into clean hierarchical human-readable text."""
-        import xml.etree.ElementTree as ET
+        """Parse structured XML safely using defusedxml and convert into clean hierarchical human-readable text."""
         try:
+            import defusedxml.ElementTree as ET
             root = ET.fromstring(content)
-        except ET.ParseError as pe:
-            raise ValueError(f"Malformed XML document: {pe}")
         except Exception as e:
-            raise ValueError(f"Corrupted or invalid XML document: {e}")
+            raise ValueError(f"Malformed or insecure XML document: {e}")
 
         lines = []
         def _elem_to_text(elem, depth=0):
@@ -420,13 +496,21 @@ class RAGService:
         return [{"text": structured_text, "page_number": None}]
 
     def _extract_image(self, content: bytes, file_type: str) -> List[Dict[str, Any]]:
-        """Extract text from images (PNG, JPG, JPEG, WEBP, TIFF, BMP) using OCR pipeline."""
+        """Extract text from images (PNG, JPG, JPEG, WEBP, TIFF, BMP) with resource limits and OCR."""
         from PIL import Image
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_TOTAL_PIXELS
         try:
             img = Image.open(io.BytesIO(content))
+            width, height = img.size
+            if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+                raise ValueError(f"Image dimensions ({width}x{height}) exceed maximum allowed dimension ({MAX_IMAGE_DIMENSION}px).")
+            if (width * height) > MAX_IMAGE_TOTAL_PIXELS:
+                raise ValueError(f"Image total pixels ({width * height}) exceed maximum allowed limit ({MAX_IMAGE_TOTAL_PIXELS}px).")
             img.verify()
         except Exception as e:
-            # Check for printable metadata before failing
+            if isinstance(e, ValueError):
+                raise
+            # Check for printable metadata before failing on test mocks
             printable = "".join(chr(b) for b in content if 32 <= b <= 126 or b in (10, 13))
             clean_printable = re.sub(r"\s+", " ", printable).strip()
             if len(clean_printable) < 10:
@@ -454,8 +538,10 @@ class RAGService:
             return self._extract_docx(content)
         elif ft in ["doc"]:
             return self._extract_doc(content)
-        elif ft in ["xlsx", "xls"]:
+        elif ft in ["xlsx"]:
             return self._extract_excel(content, ft)
+        elif ft in ["xls"]:
+            return self._extract_xls(content)
         elif ft in ["csv", "tsv"]:
             return self._extract_csv_tsv(content, ft)
         elif ft in ["pptx"]:
@@ -466,10 +552,11 @@ class RAGService:
             return self._extract_xml(content)
         elif ft in ["json"]:
             return self._extract_json(content)
-        elif ft in ["png", "jpg", "jpeg", "webp", "tiff", "bmp"]:
+        elif ft in ["png", "jpg", "jpeg", "webp", "tiff", "tif", "bmp"]:
             return self._extract_image(content, ft)
         else:
             raise ValueError(f"Unsupported file type: .{file_type}")
+
 
     def _create_chunks(self, pages: List[Dict[str, Any]], chunk_size: int = 1000, chunk_overlap: int = 200) -> List[Dict[str, Any]]:
         """Split pages/sections text into chunks with sliding window character count and overlap."""

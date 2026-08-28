@@ -81,11 +81,23 @@ def test_ocr_service_image_extraction():
 
 def test_scanned_pdf_ocr_routing():
     """Verify scanned PDF without embedded text routes to OCR pipeline."""
-    # PDF with no text stream
-    dummy_scanned_pdf = b"%PDF-1.4 Mock Scanned PDF Form Content"
-    pages = rag_service._extract_pages(dummy_scanned_pdf, file_type="pdf")
-    assert len(pages) >= 1
-    assert "text" in pages[0]
+    try:
+        import fitz
+        doc = fitz.open()
+        # Add page without text (scanned image placeholder)
+        doc.new_page()
+        valid_scanned_pdf = doc.tobytes()
+        doc.close()
+    except Exception:
+        pytest.skip("PyMuPDF not available")
+
+    with patch.object(ocr_service, "extract_scanned_pdf") as mock_ocr:
+        mock_ocr.return_value = [{"text": "Scanned Invoice OCR Text Content", "page_number": 1, "ocr_confidence": 0.95}]
+        pages = rag_service._extract_pages(valid_scanned_pdf, file_type="pdf")
+        assert len(pages) >= 1
+        assert "text" in pages[0]
+        assert mock_ocr.called
+
 
 
 # ---------------------------------------------------------------------------

@@ -102,10 +102,13 @@ async def upload_document(
             detail=str(ve)
         )
     except Exception as e:
+        import logging
+        logging.getLogger(__name__).error(f"Unexpected error ingesting document {file.filename}: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error ingesting document: {str(e)}"
+            detail="An unexpected error occurred while processing the document."
         )
+
 
     return DocumentUploadResponse(
         success=True,

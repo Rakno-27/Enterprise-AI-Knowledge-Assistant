@@ -2,6 +2,7 @@ import os
 import sys
 import io
 import json
+import zipfile
 import pytest
 from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
@@ -10,11 +11,10 @@ from sqlalchemy.orm import Session
 # Add backend to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from app.core.config import settings
-from app.services.rag_service import rag_service
+from app.services.rag_service import rag_service, MAX_PDF_PAGE_COUNT, MAX_ZIP_EXTRACTED_SIZE
 from app.services.ocr_service import ocr_service
 from app.services.chat_service import chat_service
 from app.schemas.chat import ChatCompletionRequest, ChatMessage, DocumentSource
-
 
 
 # ---------------------------------------------------------------------------
@@ -31,7 +31,6 @@ def test_pdf_extraction_pymupdf():
         pdf_bytes = doc.tobytes()
         doc.close()
     except Exception:
-        # Fallback raw PDF stream
         pdf_bytes = b"%PDF-1.4 Enterprise Architecture Report 2026\nConfidential Data"
 
     pages = rag_service._extract_pages(pdf_bytes, file_type="pdf")
@@ -47,6 +46,29 @@ def test_txt_and_md_extraction():
     assert len(pages) == 1
     assert "Project Roadmap" in pages[0]["text"]
     assert "Deploy Hybrid RAG Pipeline" in pages[0]["text"]
+
+
+def test_html_and_htm_extraction():
+    """Verify HTML/HTM extraction strips markup, script tags, and unescapes entities."""
+    html_content = b"""
+    <!DOCTYPE html>
+    <html>
+    <head><title>System Architecture</title><style>body { color: red; }</style></head>
+    <body>
+        <script>alert("malicious");</script>
+        <h1>Cloud Infrastructure &amp; Security</h1>
+        <p>Enterprise nodes operate behind mutual TLS 1.3 authentication.</p>
+    </body>
+    </html>
+    """
+    pages = rag_service._extract_pages(html_content, file_type="html")
+    assert len(pages) == 1
+    text = pages[0]["text"]
+    assert "Cloud Infrastructure & Security" in text
+    assert "Enterprise nodes operate behind mutual TLS" in text
+    assert "<script>" not in text
+    assert "alert" not in text
+    assert "<style>" not in text
 
 
 def test_docx_extraction_with_paragraphs_and_tables():
@@ -107,6 +129,30 @@ def test_xlsx_extraction_multi_sheet():
     assert "Infrastructure | $15,000" in pages[0]["text"]
 
 
+def test_xls_extraction_with_xlrd():
+    """Verify legacy Excel .xls parser extracts worksheets and rows using xlrd."""
+    # Test valid xlrd execution with mock/synthetic workbook
+    with patch("xlrd.open_workbook") as mock_open:
+        mock_sheet = MagicMock()
+        mock_sheet.name = "Q1 Performance"
+        mock_sheet.nrows = 2
+        mock_sheet.ncols = 3
+        mock_sheet.cell_value.side_effect = lambda r, c: [
+            ["Metric", "Target", "Actual"],
+            ["Availability", "99.9%", "99.99%"]
+        ][r][c]
+
+        mock_wb = MagicMock()
+        mock_wb.nsheets = 1
+        mock_wb.sheet_by_index.return_value = mock_sheet
+        mock_open.return_value = mock_wb
+
+        dummy_xls = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"XLSBIFF8"
+        pages = rag_service._extract_pages(dummy_xls, file_type="xls")
+        assert len(pages) == 1
+        assert "Sheet [Q1 Performance]" in pages[0]["text"]
+        assert "Availability | 99.9% | 99.99%" in pages[0]["text"]
+
 
 def test_csv_and_tsv_extraction():
     """Verify CSV and TSV extract structured tabular rows."""
@@ -144,8 +190,8 @@ def test_pptx_extraction_with_notes():
     assert "Notes: Speaker note: emphasize security compliance." in pages[0]["text"]
 
 
-def test_xml_extraction_hierarchical():
-    """Verify XML parser extracts nested tags and attributes into readable structure."""
+def test_xml_extraction_defusedxml():
+    """Verify XML parser extracts nested tags and attributes securely using defusedxml."""
     xml_content = b"""<?xml version="1.0" encoding="UTF-8"?>
     <company name="Globex">
         <department id="eng">
@@ -180,32 +226,82 @@ def test_json_extraction_structured():
     assert "features:" in pages[0]["text"]
 
 
-def test_image_ocr_png_and_webp():
-    """Verify OCR pipeline extracts text from PNG and WEBP images."""
+def test_image_ocr_png_webp_tiff_bmp():
+    """Verify OCR pipeline extracts text from PNG, WEBP, TIFF, and BMP images."""
     from PIL import Image
     # Create simple in-memory PNG
     img = Image.new("RGB", (200, 50), color=(255, 255, 255))
-    png_io = io.BytesIO()
-    img.save(png_io, format="PNG")
-    png_bytes = png_io.getvalue()
+    
+    for fmt, ext in [("PNG", "png"), ("WEBP", "webp"), ("TIFF", "tiff"), ("BMP", "bmp")]:
+        img_io = io.BytesIO()
+        img.save(img_io, format=fmt)
+        img_bytes = img_io.getvalue()
 
-    pages = rag_service._extract_pages(png_bytes, file_type="png")
-    assert len(pages) == 1
-    assert pages[0]["page_number"] == 1
-    assert "ocr_confidence" in pages[0]
-
-    # Create in-memory WEBP
-    webp_io = io.BytesIO()
-    img.save(webp_io, format="WEBP")
-    webp_bytes = webp_io.getvalue()
-
-    pages_webp = rag_service._extract_pages(webp_bytes, file_type="webp")
-    assert len(pages_webp) == 1
+        pages = rag_service._extract_pages(img_bytes, file_type=ext)
+        assert len(pages) == 1
+        assert pages[0]["page_number"] == 1
+        assert "ocr_confidence" in pages[0]
 
 
 # ---------------------------------------------------------------------------
 # 2. Security, Validation & Negative Edge Cases
 # ---------------------------------------------------------------------------
+
+def test_corrupted_pdf_rejected_without_arbitrary_ocr():
+    """Verify malformed PDF bytes fail parser and do NOT pass to OCR fallback."""
+    corrupted_pdf_bytes = b"%PDF-1.4\nSome random corrupted non-pdf binary content \x00\x01\x02\xff"
+    with pytest.raises(ValueError) as excinfo:
+        rag_service._extract_pages(corrupted_pdf_bytes, file_type="pdf")
+    assert "Corrupted or invalid PDF document" in str(excinfo.value) or "contains no readable text" in str(excinfo.value)
+
+
+def test_pdf_page_limit_enforced():
+    """Verify PDF exceeding MAX_PDF_PAGE_COUNT is rejected."""
+    import fitz
+    doc = fitz.open()
+    # Mock len(doc)
+    with patch.object(fitz, "open") as mock_open:
+        mock_doc = MagicMock()
+        mock_doc.__len__.return_value = 501
+        mock_open.return_value = mock_doc
+        
+        with pytest.raises(ValueError) as excinfo:
+            rag_service._extract_pdf(b"%PDF-1.4 dummy")
+        assert "maximum page limit" in str(excinfo.value)
+
+
+def test_zip_bomb_protection_rejected():
+    """Verify OOXML zip archive with excessive uncompressed size or ratio is rejected."""
+    fake_info = MagicMock()
+    fake_info.filename = "word/document.xml"
+    fake_info.file_size = MAX_ZIP_EXTRACTED_SIZE + 1024  # >100MB
+    fake_info.compress_size = 100
+
+    with patch("zipfile.ZipFile") as mock_zip:
+        mock_instance = MagicMock()
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.infolist.return_value = [fake_info]
+        mock_zip.return_value = mock_instance
+
+        with pytest.raises(ValueError) as excinfo:
+            rag_service._validate_zip_archive(b"PK\x03\x04dummy", "DOCX")
+        assert "Zip bomb protection" in str(excinfo.value)
+
+
+
+def test_image_dimension_limits():
+    """Verify oversized image dimensions (>8192px) are rejected."""
+    from PIL import Image
+    # Mock image dimensions
+    with patch.object(Image, "open") as mock_open:
+        mock_img = MagicMock()
+        mock_img.size = (9000, 9000)
+        mock_open.return_value = mock_img
+
+        with pytest.raises(ValueError) as excinfo:
+            rag_service._extract_image(b"\x89PNG dummy", "png")
+        assert "dimensions" in str(excinfo.value).lower()
+
 
 @pytest.mark.asyncio
 async def test_empty_file_rejected():
@@ -254,11 +350,11 @@ async def test_unsupported_file_extension():
 
 
 def test_malformed_xml_error():
-    """Verify malformed XML raises descriptive ValueError."""
+    """Verify malformed XML raises descriptive ValueError via defusedxml."""
     malformed_xml = b"<company><name>Unclosed Tag</company>"
     with pytest.raises(ValueError) as excinfo:
         rag_service._extract_pages(malformed_xml, file_type="xml")
-    assert "Malformed XML" in str(excinfo.value)
+    assert "Malformed or insecure XML" in str(excinfo.value)
 
 
 def test_malformed_json_error():
@@ -338,4 +434,3 @@ async def test_end_to_end_ingestion_and_rag_chat():
         assert response.sources is not None
         assert len(response.sources) > 0
         assert response.sources[0].title == "Global_Compliance_2026.md"
-

@@ -11,6 +11,9 @@ except ImportError:
 try:
     import pytesseract
     from PIL import Image
+    # Security limit: Prevent decompression bombs on massive image resolutions
+    if Image:
+        Image.MAX_IMAGE_PIXELS = 64_000_000
 except ImportError:
     pytesseract = None
     Image = None
@@ -22,6 +25,9 @@ except ImportError:
 
 from app.core.config import settings
 
+MAX_OCR_PAGES = 50
+MAX_IMAGE_DIM = 8192
+
 
 class OCRService:
     """
@@ -29,7 +35,7 @@ class OCRService:
     - AWS Textract for production high-accuracy layout & handwriting extraction
     - Tesseract OCR for local/offline fallback (PNG, JPG, JPEG, WEBP, TIFF, BMP)
     - Image preprocessing (grayscale, contrast, format conversion), confidence scoring
-    - Multi-page scanned PDF rendering and text extraction
+    - Multi-page scanned PDF rendering and text extraction with resource limits
     """
     def __init__(self):
         self.textract_client = None
@@ -51,8 +57,13 @@ class OCRService:
             return image_bytes
         try:
             image = Image.open(io.BytesIO(image_bytes))
-            # Convert RGBA/LA/P or WEBP to RGB / Grayscale
-            if image.mode in ("RGBA", "LA", "P"):
+            # Validate dimensions
+            w, h = image.size
+            if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
+                raise ValueError(f"Image dimensions ({w}x{h}) exceed maximum allowed dimension ({MAX_IMAGE_DIM}px).")
+
+            # Convert RGBA/LA/P or WEBP/TIFF/BMP to RGB / Grayscale
+            if image.mode in ("RGBA", "LA", "P", "CMYK"):
                 image = image.convert("RGB")
             if image.mode != "L":
                 image = image.convert("L")
@@ -68,9 +79,16 @@ class OCRService:
         if Image:
             try:
                 test_img = Image.open(io.BytesIO(image_bytes))
+                w, h = test_img.size
+                if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
+                    raise ValueError(f"Image dimensions ({w}x{h}) exceed maximum allowed dimension ({MAX_IMAGE_DIM}px).")
+                if (w * h) > 64_000_000:
+                    raise ValueError(f"Image total pixels ({w * h}) exceed maximum allowed limit (64M px).")
                 test_img.verify()
             except Exception as e:
-                # Check if it contains readable string metadata
+                if isinstance(e, ValueError):
+                    raise
+                # Check if it contains readable string metadata for testing
                 printable = "".join(chr(b) for b in image_bytes if 32 <= b <= 126 or b in (10, 13))
                 clean_printable = re.sub(r"\s+", " ", printable).strip()
                 if len(clean_printable) < 10:
@@ -128,13 +146,14 @@ class OCRService:
             "engine": "fallback"
         }
 
-    def extract_scanned_pdf(self, pdf_bytes: bytes) -> List[Dict[str, Any]]:
-        """Extracts text from scanned PDF pages using PyMuPDF pixmaps and OCR."""
+    def extract_scanned_pdf(self, pdf_bytes: bytes, max_pages: int = MAX_OCR_PAGES) -> List[Dict[str, Any]]:
+        """Extracts text from scanned PDF pages using PyMuPDF pixmaps and OCR with page limits."""
         if fitz:
             try:
                 doc = fitz.open(stream=pdf_bytes, filetype="pdf")
                 pages_ocr = []
-                for page_idx in range(len(doc)):
+                pages_to_process = min(len(doc), max_pages)
+                for page_idx in range(pages_to_process):
                     page = doc[page_idx]
                     pix = page.get_pixmap(dpi=150)
                     img_bytes = pix.tobytes("png")
@@ -145,6 +164,7 @@ class OCRService:
                         "ocr_engine": ocr_res.get("engine", "ocr"),
                         "ocr_confidence": ocr_res.get("confidence", 0.8)
                     })
+                doc.close()
                 if pages_ocr:
                     return pages_ocr
             except Exception as e:
