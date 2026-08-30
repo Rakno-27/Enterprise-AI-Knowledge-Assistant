@@ -110,7 +110,8 @@ async def test_factual_question_yields_concise_answer():
 @pytest.mark.asyncio
 async def test_source_attribution_in_answer():
     """
-    The mock synthesizer must append 'Source: <title>' to the answer.
+    The mock synthesizer must append '[Source: <title>]' (bracketed, matching the
+    documented grounding contract) to the synthesized answer.
     """
     mock_db = MagicMock(spec=Session)
     service = ChatService()
@@ -127,8 +128,9 @@ async def test_source_attribution_in_answer():
         resp = await service.generate_response(mock_db, req)
 
     answer = resp.content
-    assert "sample_incident_response.pdf" in answer, (
-        f"Source title must appear in the answer for attribution. Got: {answer!r}"
+    # The bracketed [Source: title] format must be present
+    assert "[Source: sample_incident_response.pdf]" in answer, (
+        f"Bracketed [Source: title] citation must appear in the answer. Got: {answer!r}"
     )
     # Also verify the sources list in the response contains the document
     assert any(s.title == "sample_incident_response.pdf" for s in (resp.sources or [])), (

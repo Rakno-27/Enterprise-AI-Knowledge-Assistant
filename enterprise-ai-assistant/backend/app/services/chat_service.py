@@ -1,3 +1,4 @@
+import re
 import uuid
 import asyncio
 from typing import AsyncGenerator, List, Optional
@@ -14,6 +15,11 @@ from app.core.config import settings
 from app.schemas.chat import ChatCompletionRequest, ChatCompletionResponse, DocumentSource, ChatMessage
 from app.services.rag_service import rag_service
 from app.models.chat import ChatMessageDB, ConversationDB
+
+
+# Whole-word greeting detector: matches "hello" or "hi" as standalone words so
+# queries such as "which document" or "high priority" are not misidentified.
+_GREETING_RE = re.compile(r"\b(?:hello|hi)\b")
 
 
 class ChatService:
@@ -169,10 +175,7 @@ class ChatService:
         each source's text, formats a concise sentence-level answer, and appends
         proper source attribution -- instead of dumping the raw context string.
         """
-        import re
-        query_lower = query.lower()
-
-        if "hello" in query_lower or "hi" in query_lower:
+        if _GREETING_RE.search(query.lower()):
             return "Hello! I am your Enterprise AI Assistant. How can I assist you with your workflows, document retrieval, or analytics today?"
 
         if not context:
@@ -204,7 +207,7 @@ class ChatService:
         for title, _ in matches:
             title = title.strip()
             if title not in seen_titles:
-                attribution_parts.append(f"Source: {title}")
+                attribution_parts.append(f"[Source: {title}]")
                 seen_titles.add(title)
 
         if attribution_parts:
