@@ -31,9 +31,10 @@ class ChatService:
         user_message = request.messages[-1].content if request.messages else ""
         sources: List[DocumentSource] = []
 
-        # Retrieve top 5 chunks from Qdrant with hybrid BM25 + Cohere reranking
+        # Retrieve top 3 chunks from Qdrant with hybrid BM25 + Cohere reranking.
+        # Limiting to 3 (from 5) keeps context focused and reduces unrelated-chunk noise.
         if request.use_rag and user_message:
-            sources = await rag_service.retrieve_context(user_message, top_k=5)
+            sources = await rag_service.retrieve_context(user_message, top_k=3)
 
         # Store user message in DB if session_id is provided
         if request.session_id:
@@ -47,11 +48,14 @@ class ChatService:
             db.add(user_db_msg)
             db.commit()
 
-        # Build grounded context prompt with citation instructions (Architecture §7 Stage 5 & 6)
+        # Build grounded context prompt with citation instructions (Architecture §7 Stage 5 & 6).
+        # Only inject sources that passed the relevance quality gate to avoid polluting the prompt
+        # with weakly-matched chunks (e.g. unrelated CSV rows from other documents).
         context_str = ""
-        if sources:
+        relevant_sources = [s for s in sources if s.score >= settings.MIN_RELEVANCE_THRESHOLD]
+        if relevant_sources:
             context_str = "\n\nRetrieved context from enterprise knowledge base:\n" + "\n".join(
-                [f"[Source: {s.title}]: {s.snippet}" for s in sources]
+                [f"[Source: {s.title}]: {s.snippet}" for s in relevant_sources]
             )
 
         system_prompt = (
@@ -159,23 +163,54 @@ class ChatService:
             yield chunk
 
     def _mock_respond(self, query: str, context: str, model: str) -> str:
+        """Synthesize a grounded answer from retrieved context without calling an LLM.
+
+        This fallback is used when no real LLM API keys are configured.  It extracts
+        each source's text, formats a concise sentence-level answer, and appends
+        proper source attribution -- instead of dumping the raw context string.
+        """
+        import re
         query_lower = query.lower()
 
         if "hello" in query_lower or "hi" in query_lower:
             return "Hello! I am your Enterprise AI Assistant. How can I assist you with your workflows, document retrieval, or analytics today?"
 
-        if context:
+        if not context:
             return (
-                f"Based on the enterprise knowledge base, here is what I found:\n\n"
-                f"{context}\n\n"
-                f"Is there anything specific in this documentation you would like me to summarize further?"
+                "I cannot find sufficient information in the enterprise knowledge base to answer this question. "
+                "Please upload relevant documentation using the Knowledge Base manager."
             )
 
-        return (
-            f"I have processed your query: **\"{query}\"** using `{model}`.\n\n"
-            f"As an enterprise assistant, I am connected to your enterprise pipelines and vector indices. "
-            f"You can upload internal guidelines, documentation, or reports using the Knowledge Base manager on the sidebar to enable RAG-augmented answers."
-        )
+        # Parse individual [Source: title]: snippet lines from the injected context block.
+        # context_str format: "\n\nRetrieved context from enterprise knowledge base:\n[Source: X]: text\n[Source: Y]: text"
+        source_pattern = re.compile(r"\[Source:\s*(.+?)\]:\s*(.+?)(?=\n\[Source:|$)", re.DOTALL)
+        matches = source_pattern.findall(context)
+
+        if not matches:
+            # Context block present but unparseable — return a safe no-answer message
+            return (
+                "I cannot find sufficient information in the enterprise knowledge base to answer this question."
+            )
+
+        # Build a short synthesized answer: use the first (most relevant) source's text
+        # and append attribution for every source cited.
+        primary_title, primary_text = matches[0]
+        primary_text = primary_text.strip()
+        answer_lines = [primary_text]
+
+        # Add attributions
+        seen_titles: set = set()
+        attribution_parts = []
+        for title, _ in matches:
+            title = title.strip()
+            if title not in seen_titles:
+                attribution_parts.append(f"Source: {title}")
+                seen_titles.add(title)
+
+        if attribution_parts:
+            answer_lines.append("\n" + " | ".join(attribution_parts))
+
+        return "\n".join(answer_lines)
 
     def _get_or_create_conversation(self, db: Session, session_id: str) -> str:
         """Return the conversation_id for the given session_id."""
