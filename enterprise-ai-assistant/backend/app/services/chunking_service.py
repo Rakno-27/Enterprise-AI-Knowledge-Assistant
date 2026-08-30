@@ -256,7 +256,7 @@ class ChunkingEngine:
             # Determine strategy
             if strategy == ChunkingStrategy.PARENT_CHILD or (strategy is None and ft == "pdf"):
                 chunks = self.parent_child_chunker.chunk(text, page_num)
-            elif strategy == ChunkingStrategy.STRUCTURAL or (strategy is None and ft in ["md", "html"]):
+            elif strategy == ChunkingStrategy.STRUCTURAL or (strategy is None and ft in ["md", "markdown", "html", "htm", "xml"]):
                 chunks = self.structural_chunker.chunk(text, page_num)
             elif strategy == ChunkingStrategy.SEMANTIC or (strategy is None and ft in ["docx", "doc", "txt"]):
                 chunks = self.semantic_chunker.chunk(text, page_num)

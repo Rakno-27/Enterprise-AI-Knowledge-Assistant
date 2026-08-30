@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, UploadFile, File, HTTPException, status, Depends
 from fastapi.responses import StreamingResponse, PlainTextResponse
 from sqlalchemy.orm import Session
@@ -16,8 +17,10 @@ from app.services.rag_service import rag_service
 from app.core.database import get_db
 from app.core.auth import get_current_user, RequireRole, RequirePermission, UserClaims
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
 
 @router.get("/health", response_model=HealthResponse, tags=["System"])
 async def health_check():
@@ -87,18 +90,35 @@ async def upload_document(
     content = await file.read()
     file_type = file.filename.split(".")[-1].lower() if "." in file.filename else "txt"
 
-    doc_metadata = await rag_service.ingest_document(
-        db=db,
-        filename=file.filename,
-        content=content,
-        file_type=file_type
-    )
+    try:
+        doc_metadata = await rag_service.ingest_document(
+            db=db,
+            filename=file.filename,
+            content=content,
+            file_type=file_type
+        )
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(ve)
+        )
+    except Exception as e:
+        logger.exception("Unexpected error ingesting document %s", file.filename)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected error occurred while processing the document."
+        ) from e
+
+
 
     return DocumentUploadResponse(
         success=True,
         document=doc_metadata,
         message=f"Successfully ingested {file.filename} into RAG Knowledge Base."
     )
+
 
 @router.get("/documents", response_model=DocumentListResponse, tags=["Knowledge Base"])
 async def list_documents(db: Session = Depends(get_db), user: UserClaims = Depends(get_current_user)):
